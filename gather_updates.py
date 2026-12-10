@@ -9,7 +9,7 @@ from datetime import datetime, date, timedelta
 from urllib.parse import urlsplit, urlunsplit
 from datetime import datetime, date, time, timedelta, timezone
 from zoneinfo import ZoneInfo
-from mqtt_homework import HomeworkPublisher
+from homework_delivery import HomeworkPublisher
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 SEEN_ITEMS_KEY = "seen_items"

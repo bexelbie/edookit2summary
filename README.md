@@ -105,26 +105,19 @@ If `EMAIL_TEST` is set, the run performs a second Azure-only translation pass af
 | `AZURE_TEST_KEY`           | Azure test API key (falls back to `AZURE_OPENAI_KEY`) |
 | `AZURE_TEST_DEPLOYMENT`    | Azure test deployment (falls back to `AZURE_OPENAI_DEPLOYMENT`) |
 
-### Optional homework MQTT publisher
+### Optional homework webhook
 
-Set `MQTT_HOST` to publish original Czech assignments to the dashboard. An
-absent, empty, or whitespace-only host disables the lane completely, without
-creating MQTT state or changing email delivery. Preview and prompt-only modes
-also skip MQTT. Credentials stay in the environment, never command arguments
-or MQTT error logs.
+Set `HOMEWORK_WEBHOOK_URL` to deliver original Czech assignments to the
+dashboard. An absent, empty, or whitespace-only URL disables this lane without
+creating state or changing email delivery. Preview and prompt-only modes skip
+delivery too. The unguessable URL is the only application secret, carried over
+the tailnet without additional authentication headers.
 
 | Variable | Description |
 | -------- | ----------- |
-| `MQTT_HOST` | Broker hostname or IP, without a scheme or port |
-| `MQTT_PORT` | Default `1883`, or `8883` with TLS |
-| `MQTT_USERNAME`, `MQTT_PASSWORD` | Optional authentication. A password requires a username |
-| `MQTT_CLIENT_ID` | Optional client ID. Use a different ID from the dashboard subscriber |
-| `MQTT_TLS` | `true` enables certificate and hostname verification, default `false` |
-| `MQTT_CA_FILE` | Optional mounted CA file, requires TLS |
-| `MQTT_CERT_FILE`, `MQTT_KEY_FILE` | Optional mounted client certificate and key, both required together with TLS |
-| `MQTT_TOPIC_ROOT` | Default `kindle-dashboard/v1`, without wildcards, empty levels, or leading/trailing slashes |
-| `MQTT_TIMEOUT` | Total broker-work budget per run in seconds, default `15`, range `1`–`120` |
-| `MQTT_OUTBOX_FILE` | Producer-only state file, default `mqtt-outbox.json` beside the cookies file |
+| `HOMEWORK_WEBHOOK_URL` | Full HTTP(S) URL with path `/school/<32–128 URL-safe random characters>`, without user information, query or fragment |
+| `HOMEWORK_TIMEOUT` | Total delivery budget per run in seconds, default `15`, range `1`–`120` |
+| `HOMEWORK_OUTBOX_FILE` | Producer-only state file, default `homework-outbox.json` beside the cookies file |
 
 The existing inbox event flow is the only discovery source. There is no new
 assignment-list poll, historical backfill, or republishing of previously seen
@@ -135,11 +128,13 @@ persistent local filesystem, including its sibling `.lock` file.
 
 Packets contain numeric assignment IDs, original paragraph strings, and the
 subject link's course name without class or recipient details. They are
-published to `assignments/<id>` using MQTT 5, retained QoS 1, and acknowledged
-only after a successful PUBACK. A broker rejection leaves the packet pending.
+posted as JSON envelopes containing `schema: 1`, `kind: assignment` and
+`payload: <packet>`. Only HTTP 200 with `{"accepted": true}` acknowledges
+delivery, after the receiver has persisted the packet. Redirects, rejection
+and missing receipts leave it pending. No proxy environment settings are used.
 Retries preserve the packet ID, discovery time, and expiry. Pending packets
 retry even when the inbox has no new items or the source check fails.
-After PUBACK, the original packet is removed from the outbox. Only a compact
+After acknowledgement, the original packet is removed from the outbox. Only a compact
 receipt containing its content hash and immutable expiry remains, so an email
 retry does not republish unchanged homework. Receipts are garbage-collected at
 expiry during the next run. Failed receipt persistence leaves the original
@@ -149,39 +144,39 @@ Yearless deadlines resolve within the posting date's August–July school year.
 The source minute is preserved, and display expiry is immediately after that
 minute. Only a Friday `23:59` deadline extends to Monday `00:00`, in
 Europe/Prague including DST. Already-expired packets are discarded. Each
-publish sets `MessageExpiryInterval` to the positive, rounded-up remaining
-seconds. Retries never extend it.
+delivery preserves its expiry, which the receiver enforces. Retries never extend it.
 
-Email and broker delivery are independent. Broker failure does not stop email
+Email and dashboard delivery are independent. Webhook failure does not stop email
 or its seen-ledger update once the packet is durable. Email failure does not
-stop MQTT. If the assignment detail or deadline is invalid, or the packet
+stop delivery. If the assignment detail or deadline is invalid, or the packet
 cannot be durably stored, email still runs but that assignment stays unseen.
 It can therefore appear in another email until the fault is resolved. No
 fallback expiry is invented.
 
-`school/status` reports the last successful inbox check, current generation
+A `kind: school_status` envelope reports the last successful inbox check, current generation
 time, pending count, and `ok` or a sanitized `error`. An empty inbox is a
 successful check and never clears homework. An email or source failure marks
 the status as an error without inventing a source-check time. Status itself is
-best effort when the broker is unavailable. Enabled MQTT failures make the
+best effort when the receiver is unavailable. Enabled webhook failures make the
 run exit nonzero after email has had its normal opportunity to run.
 `oldest_pending_at` is the oldest pending packet's immutable discovery timestamp,
 or null for an empty or unreadable queue. It exposes backlog age independently
 of the latest collection time and excludes acknowledged receipts.
 
-Broker operations run in a subprocess so the shared timeout also bounds DNS,
-TCP, TLS, and PUBACK waits. Status publishing shares the same budget.
+HTTP operations use the standard library in a subprocess so the shared timeout
+also bounds DNS, TCP, TLS and response waits. Status shares the same budget.
 An interrupted or uncertain acknowledgement may cause an idempotent retry
-with the same packet ID. A corrupt outbox, destination change (host, port, or
-topic root), or lock contention fails closed rather than overwriting queued
+with the same packet ID. A corrupt outbox, destination URL change,
+or lock contention fails closed rather than overwriting queued
 work. Do not share an outbox between collectors or change its destination
 without reviewing the pending state.
 If the outbox cannot be read or locked, status reports `outbox_pending: null`
 and `state: error` with a sanitized reason, rather than inventing a count.
 
-In the container, the default state file is `/data/mqtt-outbox.json`.
-`paho-mqtt` and `mqtt_homework.py` are included in the image. Mount TLS files
-read-only and refer to their container paths in the environment.
+In the container, the default state file is `/data/homework-outbox.json`.
+`homework_delivery.py` adds no third-party dependency or broker credentials.
+Only a SHA-256 digest of the destination URL is persisted in the outbox.
+The URL is never included in command arguments or delivery error messages.
 
 ## Usage
 

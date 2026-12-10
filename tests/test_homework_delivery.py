@@ -1,5 +1,5 @@
 # ABOUTME: Exercises durable homework delivery through the gatherer's real main path.
-# ABOUTME: Uses synthetic source pages and broker responses without external calls.
+# ABOUTME: Uses synthetic source pages and local HTTP responses without external calls.
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -10,13 +10,15 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import edookit
 import gather_updates
-import mqtt_homework as homework
+import homework_delivery as homework
 
 
 INBOX = """
@@ -43,14 +45,14 @@ Nepřekládat.</p></div></div>
 
 class HomeworkMainTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix=".mqtt-test-", dir=".")
+        self.directory = tempfile.TemporaryDirectory(prefix=".homework-test-", dir=".")
         self.addCleanup(self.directory.cleanup)
         self.directory_path = Path(self.directory.name)
         self.cookies_file = str(self.directory_path / "cookies.json")
-        self.outbox = self.directory_path / "mqtt-outbox.json"
+        self.outbox = self.directory_path / "homework-outbox.json"
         self.cookies = {"seen_items": {"/messages/detail?message=8": "2026-12-10T08:00:00+01:00"}}
         self.at = datetime(2026, 12, 10, 10, tzinfo=homework.PRAGUE)
-        self.env = {"MQTT_HOST": "broker.test"}
+        self.env = {"HOMEWORK_WEBHOOK_URL": "http://renderer.test:8071/school/" + "s" * 43}
         self.config = {"smtp_host": "smtp.test", "target_language": "English"}
         self.inbox = INBOX
         self.detail = DETAIL
@@ -66,7 +68,7 @@ class HomeworkMainTests(unittest.TestCase):
         stack.enter_context(redirect_stdout(self.stdout))
         stack.enter_context(redirect_stderr(self.stderr))
         stack.enter_context(patch.dict(os.environ, self.env, clear=True))
-        stack.enter_context(patch("mqtt_homework.now", side_effect=lambda: self.at))
+        stack.enter_context(patch("homework_delivery.now", side_effect=lambda: self.at))
         stack.enter_context(patch("gather_updates._now_in_prague", side_effect=lambda: self.at))
         stack.enter_context(patch("gather_updates.load_config", side_effect=lambda: dict(self.config)))
         stack.enter_context(patch("gather_updates.load_cookies", side_effect=lambda path: deepcopy(self.cookies)))
@@ -78,7 +80,7 @@ class HomeworkMainTests(unittest.TestCase):
         stack.enter_context(patch("gather_updates._send_alert_email"))
         self.email = stack.enter_context(patch("gather_updates.send_email", side_effect=self.send_email))
         stack.enter_context(patch("gather_updates.save_cookies", side_effect=self.save_cookies))
-        self.transport = stack.enter_context(patch("mqtt_homework.transport", side_effect=self.publish))
+        self.transport = stack.enter_context(patch("homework_delivery.transport", side_effect=self.publish))
 
     def page(self, url, *args):
         if url.endswith("/overview/updates"):
@@ -125,8 +127,8 @@ class HomeworkMainTests(unittest.TestCase):
             with self.subTest(value=value):
                 os.environ.clear()
                 if value is not None:
-                    os.environ["MQTT_HOST"] = value
-                os.environ["MQTT_PORT"] = "invalid-but-disabled"
+                    os.environ["HOMEWORK_WEBHOOK_URL"] = value
+                os.environ["HOMEWORK_TIMEOUT"] = "invalid-but-disabled"
                 self.cookies["seen_items"].pop("/assignments/detail?assignment=123", None)
                 self.assertEqual(self.run_main(), 0)
                 self.assertIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
@@ -135,7 +137,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.transport.assert_not_called()
         self.assertEqual(self.stderr.getvalue(), "")
 
-    def test_outbox_precedes_email_and_failed_broker_retries_on_no_new_items(self):
+    def test_outbox_precedes_email_and_failed_webhook_retries_on_no_new_items(self):
         def verify_durable_original():
             packet = self.state()["assignments"]["123"]["packet"]
             self.assertEqual(packet["instructions"], [
@@ -147,7 +149,7 @@ class HomeworkMainTests(unittest.TestCase):
             self.assertEqual(self.saves, [])
 
         self.before_email = verify_durable_original
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         original = self.packets()[0]
         self.assertIn("123", self.state()["assignments"])
@@ -156,7 +158,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.status()["state"], "error")
         self.assertEqual(self.status()["outbox_pending"], 1)
         self.assertEqual(self.status()["source_checked_at"], self.at.isoformat())
-        self.assertIn("mqtt-unavailable", self.stderr.getvalue())
+        self.assertIn("homework-unavailable", self.stderr.getvalue())
 
         self.broker_error = None
         self.at += timedelta(hours=1)
@@ -171,7 +173,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.fetch.call_count, 1)
         self.assertTrue(self.fetch.call_args.args[0].endswith("/overview/updates"))
 
-    def test_email_failure_does_not_prevent_mqtt_or_refresh_acknowledged_packet(self):
+    def test_email_failure_does_not_prevent_homework_or_refresh_acknowledged_packet(self):
         self.email.side_effect = RuntimeError("synthetic SMTP failure")
         self.assertEqual(self.run_main(), 1)
         original = self.packets()[0]
@@ -196,12 +198,12 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.state()["receipts"]["123"]["packet_id"], original["packet_id"])
         self.assertIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
 
-    def test_oldest_pending_at_survives_new_items_and_retry_then_clears_after_puback(self):
+    def test_oldest_pending_at_survives_new_items_and_retry_then_clears_after_receipt(self):
         source = INBOX.replace("10. 12. 2026", "24. 10. 2026")
         self.detail = DETAIL.replace("to 11. 12., 23:59", "to 25. 10., 23:59")
         self.inbox = source.replace("assignment=123", "assignment=124")
         self.at = datetime(2026, 10, 25, 2, 50, tzinfo=homework.PRAGUE, fold=0)
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         original = self.state()["assignments"]["124"]["packet"]
         oldest = original["discovered_at"]
@@ -225,7 +227,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.status()["outbox_pending"], 0)
         self.assertIsNone(self.status()["oldest_pending_at"])
         self.assertEqual(len(self.state()["receipts"]), 2)
-        self.assertIn("mqtt-unavailable", self.stderr.getvalue())
+        self.assertIn("homework-unavailable", self.stderr.getvalue())
 
     def test_outbox_enqueue_disk_error_sends_email_but_withholds_seen_assignment(self):
         save = homework.atomic_save
@@ -238,14 +240,14 @@ class HomeworkMainTests(unittest.TestCase):
                 raise OSError("synthetic private disk detail")
             save(path, state)
 
-        with patch("mqtt_homework.atomic_save", side_effect=fail_packet_write):
+        with patch("homework_delivery.atomic_save", side_effect=fail_packet_write):
             self.assertEqual(self.run_main(), 1)
         self.email.assert_called_once()
         self.assertNotIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
         self.assertEqual(self.state()["assignments"], {})
         self.assertEqual(self.packets(), [])
         self.assertEqual(self.status()["outbox_pending"], 0)
-        self.assertIn("mqtt-outbox-write-failed", self.status()["error"])
+        self.assertIn("homework-outbox-write-failed", self.status()["error"])
         self.assertNotIn("synthetic private", self.stderr.getvalue())
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(len(self.packets()), 1)
@@ -262,13 +264,13 @@ class HomeworkMainTests(unittest.TestCase):
                 raise OSError("synthetic disk failure")
             save(path, state)
 
-        with patch("mqtt_homework.atomic_save", side_effect=fail_ack_write):
+        with patch("homework_delivery.atomic_save", side_effect=fail_ack_write):
             self.assertEqual(self.run_main(), 1)
         original = self.packets()[0]
         self.assertIn("123", self.state()["assignments"])
         self.assertEqual(self.state()["receipts"], {})
         self.assertEqual(self.status()["outbox_pending"], 1)
-        self.assertIn("mqtt-outbox-write-failed", self.stderr.getvalue())
+        self.assertIn("homework-outbox-write-failed", self.stderr.getvalue())
         self.at += timedelta(hours=1)
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.packets(), [original, original])
@@ -276,13 +278,13 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertIn("123", self.state()["receipts"])
         self.assertEqual(self.email.call_count, 1)
 
-    def test_partial_pubacks_persist_only_confirmed_packets_and_retry_remainder(self):
+    def test_partial_receipts_persist_only_confirmed_packets_and_retry_remainder(self):
         self.inbox += INBOX.replace("assignment=123", "assignment=124")
 
         def partial_publish(config, messages, timeout):
             self.published.extend(deepcopy(messages))
             if messages[0]["id"] != "status":
-                return ["123"], "mqtt-publish-failed"
+                return ["123"], "homework-delivery-failed"
             return ["status"], None
 
         self.transport.side_effect = partial_publish
@@ -296,9 +298,9 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual([packet["assignment_id"] for packet in self.packets()], ["123", "124", "124"])
         self.assertEqual(self.email.call_count, 1)
-        self.assertIn("mqtt-publish-failed", self.stderr.getvalue())
+        self.assertIn("homework-delivery-failed", self.stderr.getvalue())
 
-    def test_email_ledger_disk_failure_cannot_prevent_queued_mqtt_delivery(self):
+    def test_email_ledger_disk_failure_cannot_prevent_queued_homework_delivery(self):
         with patch("gather_updates.save_cookies", side_effect=OSError("synthetic ledger disk failure")):
             with self.assertRaisesRegex(OSError, "ledger disk failure"):
                 self.run_main()
@@ -310,7 +312,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertIn("collector-failed", self.stderr.getvalue())
 
     def test_source_error_retries_pending_without_inventing_successful_check(self):
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         original_check = self.status()["source_checked_at"]
         self.at += timedelta(hours=1)
@@ -326,7 +328,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertIn("synthetic expired session", self.stderr.getvalue())
 
     def test_expired_outbox_is_discarded_not_republished_or_extended(self):
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         self.at = datetime(2026, 12, 14, tzinfo=homework.PRAGUE)
         self.broker_error = None
@@ -337,7 +339,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertIsNone(self.status()["oldest_pending_at"])
         self.assertEqual(self.status()["state"], "ok")
         self.assertTrue(all(message["payload"] for message in self.published))
-        self.assertIn("mqtt-unavailable", self.stderr.getvalue())
+        self.assertIn("homework-unavailable", self.stderr.getvalue())
 
     def test_receipt_survives_email_retry_then_expires_without_extending_or_republishing(self):
         self.assertEqual(self.run_main(), 0)
@@ -359,7 +361,7 @@ class HomeworkMainTests(unittest.TestCase):
         original = self.packets()[0]
         del self.cookies["seen_items"]["/assignments/detail?assignment=123"]
         self.detail = DETAIL.replace("Přečti si zadanou stránku.", "Napiš dvě věty.")
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         self.assertEqual(self.state()["receipts"]["123"]["packet_id"], original["packet_id"])
         pending = self.state()["assignments"]["123"]["packet"]
@@ -371,7 +373,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.state()["receipts"]["123"]["packet_id"], pending["packet_id"])
         self.assertNotIn("instructions", self.outbox.read_text())
         self.assertEqual(self.packets(), [original, pending, pending])
-        self.assertIn("mqtt-unavailable", self.stderr.getvalue())
+        self.assertIn("homework-unavailable", self.stderr.getvalue())
 
     def test_invalid_assignment_retains_email_and_ledger_retry_without_inventing_expiry(self):
         for deadline in ("", "to 9. 12., 23:59", "not a deadline"):
@@ -380,10 +382,10 @@ class HomeworkMainTests(unittest.TestCase):
                 self.assertEqual(self.run_main(), 1)
                 self.assertNotIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
                 self.assertEqual(self.state()["assignments"], {})
-                self.assertIn("mqtt-assignment-invalid", self.status()["error"])
+                self.assertIn("homework-assignment-invalid", self.status()["error"])
         self.assertEqual(self.email.call_count, 3)
         self.assertEqual(self.packets(), [])
-        self.assertIn("mqtt-assignment-invalid", self.stderr.getvalue())
+        self.assertIn("homework-assignment-invalid", self.stderr.getvalue())
 
     def test_unrelated_items_can_advance_when_assignment_cannot_be_queued(self):
         self.inbox += """
@@ -396,15 +398,15 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.run_main(), 1)
         self.assertIn("/evaluation/detail?evaluationId=42", self.cookies["seen_items"])
         self.assertNotIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
-        self.assertIn("mqtt-assignment-invalid", self.stderr.getvalue())
+        self.assertIn("homework-assignment-invalid", self.stderr.getvalue())
 
     def test_no_smtp_still_requires_durable_packet_before_seen_advance(self):
         self.config["smtp_host"] = ""
-        with patch("mqtt_homework.atomic_save", side_effect=OSError("disk full")):
+        with patch("homework_delivery.atomic_save", side_effect=OSError("disk full")):
             self.assertEqual(self.run_main(), 1)
         self.email.assert_not_called()
         self.assertNotIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
-        self.assertIn("mqtt-outbox-write-failed", self.stderr.getvalue())
+        self.assertIn("homework-outbox-write-failed", self.stderr.getvalue())
 
     def test_corrupt_state_is_preserved_and_reported_without_losing_email(self):
         self.outbox.write_text('{"schema": 1, "assignments": {"123": {}}}')
@@ -416,10 +418,10 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertIsNone(self.status()["oldest_pending_at"])
         self.assertEqual(self.status()["state"], "error")
         self.assertEqual(self.status()["source_checked_at"], self.at.isoformat())
-        self.assertIn("mqtt-config-or-outbox-error", self.stderr.getvalue())
+        self.assertIn("homework-config-or-outbox-error", self.stderr.getvalue())
 
     def test_inbox_failure_preserves_last_successful_check_and_retries_outbox(self):
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         original_check = self.status()["source_checked_at"]
         self.broker_error = None
@@ -444,7 +446,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.stderr.getvalue(), "")
 
     def test_corrupt_packet_is_not_republished_or_silently_removed(self):
-        self.broker_error = "mqtt-unavailable"
+        self.broker_error = "homework-unavailable"
         self.assertEqual(self.run_main(), 1)
         state = self.state()
         del state["assignments"]["123"]["packet"]["title"]
@@ -457,7 +459,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(len(self.published), 3)
         self.assertEqual(self.status()["outbox_pending"], None)
         self.assertEqual(self.status()["state"], "error")
-        self.assertIn("mqtt-config-or-outbox-error", self.stderr.getvalue())
+        self.assertIn("homework-config-or-outbox-error", self.stderr.getvalue())
 
     def test_course_without_a_subject_link_cannot_publish_recipient_identity(self):
         self.detail = DETAIL.replace(
@@ -477,20 +479,20 @@ class HomeworkMainTests(unittest.TestCase):
             self.assertEqual(self.status()["outbox_pending"], None)
             self.assertEqual(self.status()["state"], "error")
             self.assertNotIn("/assignments/detail?assignment=123", self.cookies["seen_items"])
-            self.assertIn("mqtt-config-or-outbox-error", self.stderr.getvalue())
+            self.assertIn("homework-config-or-outbox-error", self.stderr.getvalue())
         finally:
             publisher.lock.close()
 
-    def test_invalid_mqtt_config_is_sanitized_and_does_not_prevent_email(self):
-        os.environ["MQTT_HOST"] = "mqtt://synthetic-user:synthetic-password@broker"
+    def test_invalid_webhook_config_is_sanitized_and_does_not_prevent_email(self):
+        os.environ["HOMEWORK_WEBHOOK_URL"] = "mqtt://synthetic-user:synthetic-password@broker"
         self.assertEqual(self.run_main(), 1)
         self.email.assert_called_once()
         self.transport.assert_not_called()
         self.assertEqual(list(self.directory_path.iterdir()), [])
         self.assertNotIn("synthetic-password", self.stderr.getvalue())
-        self.assertIn("mqtt-config-or-outbox-error", self.stderr.getvalue())
+        self.assertIn("homework-config-or-outbox-error", self.stderr.getvalue())
 
-    def test_preview_modes_never_create_mqtt_state_or_publish(self):
+    def test_preview_modes_never_create_homework_state_or_publish(self):
         for flag in ("--dry-run", "--dry-run-html", "--prompt-for-date"):
             args = [flag, "2026-12-10"] if flag == "--prompt-for-date" else [flag]
             with self.subTest(flag=flag):
@@ -501,7 +503,7 @@ class HomeworkMainTests(unittest.TestCase):
         self.assertEqual(self.saves, [])
 
     def test_producer_outbox_path_is_configurable(self):
-        os.environ["MQTT_OUTBOX_FILE"] = str(self.directory_path / "homework-state.json")
+        os.environ["HOMEWORK_OUTBOX_FILE"] = str(self.directory_path / "homework-state.json")
         self.assertEqual(self.run_main(), 0)
         self.assertFalse(self.outbox.exists())
         self.assertTrue((self.directory_path / "homework-state.json").is_file())
@@ -593,104 +595,115 @@ class DeadlineTests(unittest.TestCase):
                 self.assertEqual(expiry.isoformat(), expected)
 
 
-class MqttTransportTests(unittest.TestCase):
+class WebhookTransportTests(unittest.TestCase):
     def setUp(self):
         self.at = datetime(2026, 12, 10, 10, tzinfo=timezone.utc)
-        self.config = homework.mqtt_config({
-            "MQTT_HOST": "broker.test", "MQTT_TLS": "true",
-            "MQTT_USERNAME": "synthetic-user", "MQTT_PASSWORD": "synthetic-password",
-            "MQTT_CA_FILE": "synthetic-ca.pem", "MQTT_CERT_FILE": "synthetic-cert.pem",
-            "MQTT_KEY_FILE": "synthetic-key.pem", "MQTT_CLIENT_ID": "school-producer",
+        self.config = homework.webhook_config({
+            "HOMEWORK_WEBHOOK_URL": "http://renderer.test:8071/school/" + "s" * 43,
         })
         self.messages = [{
-            "id": "123", "topic": "kindle-dashboard/v1/assignments/123",
+            "id": "123", "kind": "assignment",
             "payload": {"instructions": ["Přečti si."]},
             "expires_at": (self.at + timedelta(seconds=2, microseconds=1)).isoformat(),
         }]
 
-    def broker(self, rejected=False, confirmed=True, refused=False):
-        client = Mock()
-        client.connect.side_effect = lambda *a, **k: client.on_connect(
-            client, None, None, SimpleNamespace(is_failure=refused), None)
-        info = Mock(mid=7, rc=0)
-        info.is_published.return_value = confirmed
-        info.wait_for_publish.side_effect = lambda **kw: client.on_publish(
-            client, None, 7, SimpleNamespace(is_failure=rejected), None)
-        client.publish.return_value = info
-        return client
+    def server(self, status=200, body=b'{"accepted":true}', fail_after=None):
+        requests = []
 
-    def test_mqtt5_tls_auth_retained_qos1_and_rounded_up_expiry_require_puback(self):
-        import paho.mqtt.client as mqtt
-        client = self.broker()
-        with patch("paho.mqtt.client.Client", return_value=client) as factory, \
-                patch("mqtt_homework.now", return_value=self.at):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append((
+                    self.path, self.headers,
+                    json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                ))
+                code = 503 if fail_after is not None and len(requests) > fail_after else status
+                self.send_response(code)
+                self.send_header("Location", "/redirect-target")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.config["url"] = f"http://127.0.0.1:{server.server_port}/school/" + "s" * 43
+        return requests
+
+    def test_real_http_posts_original_json_without_additional_authentication(self):
+        requests = self.server()
+        with patch("homework_delivery.now", return_value=self.at):
             self.assertEqual(homework.publish_batch(self.config, self.messages), (["123"], None))
-        self.assertEqual(factory.call_args.kwargs["protocol"], mqtt.MQTTv5)
-        self.assertEqual(factory.call_args.kwargs["client_id"], "school-producer")
-        client.username_pw_set.assert_called_once_with("synthetic-user", "synthetic-password")
-        client.tls_set.assert_called_once_with(
-            ca_certs="synthetic-ca.pem", certfile="synthetic-cert.pem", keyfile="synthetic-key.pem")
-        kwargs = client.publish.call_args.kwargs
-        self.assertEqual(kwargs["qos"], 1)
-        self.assertTrue(kwargs["retain"])
-        self.assertEqual(kwargs["properties"].MessageExpiryInterval, 3)
-        client.publish.return_value.wait_for_publish.assert_called_once_with(timeout=15)
-        client.disconnect.assert_called_once()
-        client.loop_stop.assert_called_once()
+        path, headers, body = requests[0]
+        self.assertEqual(path, "/school/" + "s" * 43)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertIsNone(headers["Authorization"])
+        self.assertEqual(body, {
+            "schema": 1, "kind": "assignment", "payload": self.messages[0]["payload"],
+        })
 
-    def test_rejected_unconfirmed_or_refused_delivery_is_not_acknowledged(self):
-        for options, error in [
-            ({"rejected": True}, "mqtt-publish-failed"),
-            ({"confirmed": False}, "mqtt-publish-failed"),
-            ({"refused": True}, "mqtt-connect-failed"),
-        ]:
-            with self.subTest(options=options):
-                client = self.broker(**options)
-                with patch("paho.mqtt.client.Client", return_value=client), \
-                        patch("mqtt_homework.now", return_value=self.at):
-                    self.assertEqual(homework.publish_batch(self.config, self.messages), ([], error))
+    def test_rejections_redirects_and_missing_receipts_are_not_acknowledged(self):
+        for status, body in [(503, b'{}'), (302, b'{}'), (200, b'{}'),
+                             (200, b'{"accepted":false}'), (200, b'not JSON')]:
+            with self.subTest(status=status, body=body):
+                requests = self.server(status, body)
+                with patch("homework_delivery.now", return_value=self.at):
+                    acked, error = homework.publish_batch(self.config, self.messages)
+                self.assertEqual(acked, [])
+                self.assertIsNotNone(error)
+                self.assertEqual(len(requests), 1)
 
-    def test_expired_packet_is_not_published(self):
-        client = self.broker()
-        with patch("paho.mqtt.client.Client", return_value=client), \
-                patch("mqtt_homework.now", return_value=self.at + timedelta(seconds=3)):
+    def test_partial_delivery_retains_confirmed_receipts(self):
+        self.server(fail_after=1)
+        with patch("homework_delivery.now", return_value=self.at):
+            acked, error = homework.publish_batch(
+                self.config, self.messages + [dict(self.messages[0], id="124")])
+        self.assertEqual(acked, ["123"])
+        self.assertIsNotNone(error)
+
+    def test_expired_packet_is_not_posted(self):
+        requests = self.server()
+        with patch("homework_delivery.now", return_value=self.at + timedelta(seconds=3)):
             self.assertEqual(homework.publish_batch(self.config, self.messages), (["123"], None))
-        client.publish.assert_not_called()
+        self.assertEqual(requests, [])
 
-    def test_worker_deadline_includes_dns_tls_and_puback_without_credentials_in_argv(self):
-        with patch("mqtt_homework.subprocess.run", side_effect=subprocess.TimeoutExpired("synthetic", 15)) as run:
-            self.assertEqual(homework.transport(self.config, self.messages, 15), ([], "mqtt-unavailable"))
+    def test_worker_deadline_includes_dns_and_http_without_private_url_in_argv(self):
+        with patch("homework_delivery.subprocess.run", side_effect=subprocess.TimeoutExpired("synthetic", 15)) as run:
+            self.assertEqual(homework.transport(self.config, self.messages, 15), ([], "homework-unavailable"))
         self.assertEqual(run.call_args.kwargs["timeout"], 15)
-        self.assertNotIn("synthetic-password", str(run.call_args.args))
-        self.assertIn("synthetic-password", run.call_args.kwargs["input"])
+        self.assertNotIn(self.config["url"], str(run.call_args.args))
+        self.assertIn(self.config["url"], run.call_args.kwargs["input"])
         self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
-    def test_invalid_auth_tls_topic_and_network_settings_are_rejected(self):
+    def test_invalid_urls_and_timeouts_are_rejected(self):
         invalid = [
-            {"MQTT_HOST": "mqtt://broker"}, {"MQTT_HOST": "user@broker"},
-            {"MQTT_HOST": "broker:1883"}, {"MQTT_HOST": "bad host"},
-            {"MQTT_PORT": "0"}, {"MQTT_PORT": "65536"}, {"MQTT_PORT": "no"},
-            {"MQTT_TIMEOUT": "nan"}, {"MQTT_TIMEOUT": "0"}, {"MQTT_TIMEOUT": "121"},
-            {"MQTT_TLS": "sometimes"}, {"MQTT_PASSWORD": "synthetic"},
-            {"MQTT_CA_FILE": "ca.pem"},
-            {"MQTT_TLS": "true", "MQTT_CERT_FILE": "cert.pem"},
-            {"MQTT_TOPIC_ROOT": ""}, {"MQTT_TOPIC_ROOT": "/root"},
-            {"MQTT_TOPIC_ROOT": "root/"}, {"MQTT_TOPIC_ROOT": "root//sub"},
-            {"MQTT_TOPIC_ROOT": "root/#"}, {"MQTT_TOPIC_ROOT": "root/+"},
-            {"MQTT_TOPIC_ROOT": "root\x00"}, {"MQTT_CLIENT_ID": "bad\nid"},
+            {"HOMEWORK_WEBHOOK_URL": "mqtt://broker"},
+            {"HOMEWORK_WEBHOOK_URL": "http://user:password@broker/school/" + "s" * 43},
+            {"HOMEWORK_WEBHOOK_URL": self.config["url"] + "?secret=no"},
+            {"HOMEWORK_WEBHOOK_URL": self.config["url"] + "#fragment"},
+            {"HOMEWORK_WEBHOOK_URL": self.config["url"].replace(":8071", ":0")},
+            {"HOMEWORK_WEBHOOK_URL": self.config["url"].replace(":8071", ":65536")},
+            {"HOMEWORK_WEBHOOK_URL": "http://bad\nhost/school/" + "s" * 43},
+            {"HOMEWORK_WEBHOOK_URL": "http://broker/school/short"},
+            {"HOMEWORK_TIMEOUT": "nan"}, {"HOMEWORK_TIMEOUT": "0"},
+            {"HOMEWORK_TIMEOUT": "121"},
         ]
         for settings in invalid:
             with self.subTest(settings=settings):
                 with self.assertRaises(ValueError):
-                    homework.mqtt_config({"MQTT_HOST": "broker", **settings})
+                    homework.webhook_config({"HOMEWORK_WEBHOOK_URL": self.config["url"], **settings})
 
 
 class AtomicOutboxTests(unittest.TestCase):
     def test_atomic_replace_failure_preserves_previous_durable_state_and_cleans_scratch(self):
-        with tempfile.TemporaryDirectory(prefix=".mqtt-test-", dir=".") as directory:
+        with tempfile.TemporaryDirectory(prefix=".homework-test-", dir=".") as directory:
             path = Path(directory) / "outbox.json"
             homework.atomic_save(path, {"original": True})
-            with patch("mqtt_homework.os.replace", side_effect=OSError("synthetic disk failure")):
+            with patch("homework_delivery.os.replace", side_effect=OSError("synthetic disk failure")):
                 with self.assertRaises(OSError):
                     homework.atomic_save(path, {"replacement": True})
             self.assertEqual(json.loads(path.read_text()), {"original": True})

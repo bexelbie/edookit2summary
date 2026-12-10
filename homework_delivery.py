@@ -1,9 +1,8 @@
-# ABOUTME: Queues original homework durably and publishes retained MQTT 5 packets.
-# ABOUTME: Keeps broker delivery independent of the email seen-item ledger.
+# ABOUTME: Queues original homework durably and delivers it to a private webhook.
+# ABOUTME: Keeps dashboard delivery independent of the email seen-item ledger.
 
 import fcntl
 import hashlib
-import ipaddress
 import json
 import math
 import os
@@ -11,10 +10,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -78,45 +78,22 @@ def assignment_packet(item, detail, discovered_at):
     return packet
 
 
-def mqtt_config(env):
-    """Validate all enabled settings without importing the optional client."""
-    host = env.get("MQTT_HOST", "").strip()
-    if not host:
+def webhook_config(env):
+    """Validate settings without exposing the private webhook address."""
+    url = env.get("HOMEWORK_WEBHOOK_URL", "").strip()
+    if not url:
         return None
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        if (len(host) > 253 or not all(
-            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
-            for label in host.rstrip(".").encode("idna").decode("ascii").split(".")
-        )):
-            raise ValueError("invalid-mqtt-config")
-    tls = env.get("MQTT_TLS", "false").lower()
-    if tls not in ("true", "false"):
-        raise ValueError("invalid-mqtt-config")
-    tls = tls == "true"
-    root = env.get("MQTT_TOPIC_ROOT", "kindle-dashboard/v1")
-    if (not root or root.startswith(("/", "$")) or root.endswith("/")
-            or "//" in root or any(ord(c) < 32 or ord(c) == 127 or c in "+#" for c in root)
-            or len(root.encode()) > 65000):
-        raise ValueError("invalid-mqtt-config")
-    port = int(env.get("MQTT_PORT", "8883" if tls else "1883"))
-    timeout = float(env.get("MQTT_TIMEOUT", "15"))
-    if not 1 <= port <= 65535 or not math.isfinite(timeout) or not 1 <= timeout <= 120:
-        raise ValueError("invalid-mqtt-config")
-    user, password = env.get("MQTT_USERNAME", ""), env.get("MQTT_PASSWORD", "")
-    client_id = env.get("MQTT_CLIENT_ID", "")
-    ca, cert, key = (env.get(name, "") for name in
-                     ("MQTT_CA_FILE", "MQTT_CERT_FILE", "MQTT_KEY_FILE"))
-    if ((password and not user) or bool(cert) != bool(key)
-            or ((ca or cert or key) and not tls)
-            or any(ord(c) < 32 for c in client_id) or len(client_id.encode()) > 65535
-            or "\x00" in user or "\x00" in password
-            or len(user.encode()) > 65535 or len(password.encode()) > 65535):
-        raise ValueError("invalid-mqtt-config")
-    return dict(host=host, port=port, root=root, timeout=timeout, tls=tls,
-                username=user, password=password, ca=ca, cert=cert, key=key,
-                client_id=client_id)
+    parsed = urlsplit(url)
+    timeout = float(env.get("HOMEWORK_TIMEOUT", "15"))
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+            or not re.fullmatch(r"/school/[A-Za-z0-9_-]{32,128}", parsed.path)
+            or any(c.isspace() or ord(c) < 32 for c in url)
+            or (parsed.port is not None and not 1 <= parsed.port <= 65535)
+            or not math.isfinite(timeout) or not 1 <= timeout <= 120):
+        raise ValueError("invalid-homework-config")
+    return {"url": url, "timeout": timeout}
 
 
 def atomic_save(path, state):
@@ -138,9 +115,9 @@ def atomic_save(path, state):
 
 
 def transport(config, messages, timeout):
-    """Bound DNS, TCP, TLS and PUBACK waits together in a disposable process."""
+    """Bound all networking and response waits together in a disposable process."""
     if timeout <= 0:
-        return [], "mqtt-timeout"
+        return [], "homework-timeout"
     try:
         result = subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), "--publish"],
@@ -151,82 +128,60 @@ def transport(config, messages, timeout):
         response = json.loads(result.stdout)
         return response["acked"], response["error"]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        return [], "mqtt-unavailable"
+        return [], "homework-unavailable"
 
 
 def publish_batch(config, messages):
     """Run only in the bounded worker; never log exception text or settings."""
-    import paho.mqtt.client as mqtt
-    from paho.mqtt.packettypes import PacketTypes
-    from paho.mqtt.properties import Properties
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
 
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     acked = []
-    connected = threading.Event()
-    rejected = set()
-    connect_failed = []
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv5,
-                         client_id=config["client_id"])
-    client.connect_timeout = config["timeout"]
-
-    def on_connect(client, userdata, flags, reason, properties):
-        if reason.is_failure:
-            connect_failed.append(True)
-        connected.set()
-
-    def on_publish(client, userdata, mid, reason, properties):
-        if reason.is_failure:
-            rejected.add(mid)
-
-    client.on_connect = on_connect
-    client.on_publish = on_publish
-    if config["username"]:
-        client.username_pw_set(config["username"], config["password"] or None)
-    if config["tls"]:
-        client.tls_set(ca_certs=config["ca"] or None,
-                       certfile=config["cert"] or None, keyfile=config["key"] or None)
+    deadline = time.monotonic() + config["timeout"]
     try:
-        client.connect(config["host"], config["port"], keepalive=30)
-        client.loop_start()
-        if not connected.wait(config["timeout"]) or connect_failed:
-            return acked, "mqtt-connect-failed"
         for message in messages:
-            properties = Properties(PacketTypes.PUBLISH)
             if "expires_at" in message:
-                remaining = (
-                    datetime.fromisoformat(message["expires_at"]).astimezone(timezone.utc)
-                    - now().astimezone(timezone.utc)
-                ).total_seconds()
-                if remaining <= 0:
+                if datetime.fromisoformat(message["expires_at"]) <= now():
                     acked.append(message["id"])
                     continue
-                properties.MessageExpiryInterval = math.ceil(remaining)
-            info = client.publish(
-                message["topic"], json.dumps(message["payload"], ensure_ascii=False),
-                qos=1, retain=True, properties=properties,
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return acked, "homework-timeout"
+            request = Request(
+                config["url"],
+                data=json.dumps({
+                    "schema": 1, "kind": message["kind"], "payload": message["payload"],
+                }, ensure_ascii=False, allow_nan=False).encode(),
+                headers={"Content-Type": "application/json"}, method="POST",
             )
-            info.wait_for_publish(timeout=config["timeout"])
-            if (info.rc != mqtt.MQTT_ERR_SUCCESS or not info.is_published()
-                    or info.mid in rejected):
-                return acked, "mqtt-publish-failed"
+            with opener.open(request, timeout=remaining) as response:
+                body = response.read(4097)
+                receipt = json.loads(body) if len(body) <= 4096 else None
+                if (response.status != 200 or len(body) > 4096
+                        or not isinstance(receipt, dict) or set(receipt) != {"accepted"}
+                        or receipt["accepted"] is not True):
+                    return acked, "homework-delivery-failed"
             acked.append(message["id"])
         return acked, None
+    except HTTPError as error:
+        error.close()
+        return acked, "homework-unavailable"
     except Exception:
-        return acked, "mqtt-unavailable"
-    finally:
-        client.disconnect()
-        client.loop_stop()
+        return acked, "homework-unavailable"
 
 
 class HomeworkPublisher:
     def __init__(self, cookies_file, env=None):
         env = os.environ if env is None else env
-        self.enabled = bool(env.get("MQTT_HOST", "").strip())
+        self.enabled = bool(env.get("HOMEWORK_WEBHOOK_URL", "").strip())
         self.errors = []
         self.config = None
         self.lock = None
         self.ready = False
         self.state_readable = False
-        self.path = Path(cookies_file).parent / "mqtt-outbox.json"
+        self.path = Path(cookies_file).parent / "homework-outbox.json"
         self.state = {
             "schema": OUTBOX_SCHEMA, "source_checked_at": None,
             "assignments": {}, "receipts": {},
@@ -234,11 +189,11 @@ class HomeworkPublisher:
         if not self.enabled:
             return
         try:
-            self.config = mqtt_config(env)
-            self.path = Path(env.get("MQTT_OUTBOX_FILE") or self.path)
+            self.config = webhook_config(env)
+            self.path = Path(env.get("HOMEWORK_OUTBOX_FILE") or self.path)
             if self.path.resolve() == Path(cookies_file).resolve():
                 raise ValueError("invalid-outbox-path")
-            destination = {key: self.config[key] for key in ("host", "port", "root")}
+            destination = hashlib.sha256(self.config["url"].encode()).hexdigest()
             self.lock = self.path.with_suffix(".lock").open("a")
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if self.path.exists():
@@ -279,7 +234,7 @@ class HomeworkPublisher:
             self.state_readable = True
             self.ready = True
         except Exception:
-            self.fail("mqtt-config-or-outbox-error")
+            self.fail("homework-config-or-outbox-error")
 
     def fail(self, code):
         if code not in self.errors:
@@ -291,7 +246,7 @@ class HomeworkPublisher:
             atomic_save(self.path, self.state)
             return True
         except OSError:
-            self.fail("mqtt-outbox-write-failed")
+            self.fail("homework-outbox-write-failed")
             self.ready = False
             return False
 
@@ -309,7 +264,7 @@ class HomeworkPublisher:
         try:
             packet = assignment_packet(item, detail, now())
         except (ValueError, TypeError, KeyError):
-            self.fail("mqtt-assignment-invalid")
+            self.fail("homework-assignment-invalid")
             return False
         assignment_id = packet["assignment_id"]
         previous = self.state["assignments"].get(assignment_id)
@@ -346,7 +301,7 @@ class HomeworkPublisher:
                     active[assignment_id] = entry
                     messages.append({
                         "id": assignment_id,
-                        "topic": f'{self.config["root"]}/assignments/{assignment_id}',
+                        "kind": "assignment",
                         "payload": packet,
                         "expires_at": packet["display_expires_at"],
                     })
@@ -391,13 +346,13 @@ class HomeworkPublisher:
             if self.errors:
                 status["error"] = ", ".join(self.errors)
             _, error = transport(self.config, [{
-                "id": "status", "topic": f'{self.config["root"]}/school/status',
+                "id": "status", "kind": "school_status",
                 "payload": status,
             }], deadline - time.monotonic())
             if error:
                 self.fail(error)
         except Exception:
-            self.fail("mqtt-outbox-error")
+            self.fail("homework-outbox-error")
         finally:
             if self.lock:
                 self.lock.close()
@@ -409,4 +364,4 @@ if __name__ == "__main__":
         acked, error = publish_batch(request["config"], request["messages"])
         print(json.dumps({"acked": acked, "error": error}))
     except Exception:
-        print(json.dumps({"acked": [], "error": "mqtt-unavailable"}))
+        print(json.dumps({"acked": [], "error": "homework-unavailable"}))
