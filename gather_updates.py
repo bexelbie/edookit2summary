@@ -9,6 +9,7 @@ from datetime import datetime, date, timedelta
 from urllib.parse import urlsplit, urlunsplit
 from datetime import datetime, date, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+from mqtt_homework import HomeworkPublisher
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 SEEN_ITEMS_KEY = "seen_items"
@@ -317,14 +318,14 @@ def parse_action_items(html):
     return items
 
 
-def fetch_item_detail(item, cookies, cookies_file):
+def fetch_item_detail(item, cookies, cookies_file, *, include_assignment_content=False):
     """Fetch the detail page for an inbox item and return parsed fields."""
     if not item["url"]:
         return None
     url = BASE_URL + item["url"]
     html = fetch_page(url, cookies, cookies_file)
     try:
-        return parse_detail_page(html)
+        return parse_detail_page(html, include_assignment_content=include_assignment_content)
     except (AuthError, RuntimeError):
         return None
 
@@ -726,6 +727,24 @@ def main(argv=None):
         help="Build the exact translation prompt for a UTC calendar day without calling the model",
     )
     args = parser.parse_args(argv)
+    publisher = HomeworkPublisher(args.cookies_file, {} if (
+        args.dry_run or args.dry_run_html or args.prompt_for_date is not None
+    ) else None)
+    failed = True
+    try:
+        result = gather(args, publisher)
+        failed = False
+        return result
+    except SystemExit as exc:
+        failed = exc.code not in (0, None)
+        raise
+    finally:
+        publisher.finish(collector_failed=failed)
+        if not failed and publisher.errors:
+            sys.exit(1)
+
+
+def gather(args, publisher):
     is_dry = args.dry_run or args.dry_run_html
     skip_delivery = is_dry or args.prompt_for_date is not None
     should_send_email = not skip_delivery
@@ -772,6 +791,7 @@ def main(argv=None):
     try:
         inbox_html = fetch_page(BASE_URL + "/overview/updates", cookies, args.cookies_file)
         all_items = parse_inbox(inbox_html)
+        publisher.source_checked()
     except AuthError as e:
         print(f"Error: {e}", file=sys.stderr)
         if should_send_email:
@@ -910,15 +930,20 @@ def main(argv=None):
 
     # Fetch details for each item
     details_by_url = {}
+    queued_by_url = {}
     for i, item in enumerate(new_items, 1):
         if item["url"]:
             print(
                 f"Fetching item {i}/{len(new_items)}...",
                 file=progress_stream,
             )
-            detail = fetch_item_detail(item, cookies, args.cookies_file)
+            detail = fetch_item_detail(
+                item, cookies, args.cookies_file,
+                include_assignment_content=publisher.enabled and item["type"] == "assignment",
+            )
             if detail:
                 details_by_url[item["url"]] = detail
+            queued_by_url[item["url"]] = publisher.enqueue(item, detail)
 
     # Download attachments only when email delivery is enabled; prompt-only mode
     # only needs the attachment names already present in the detail parse.
@@ -990,7 +1015,7 @@ def main(argv=None):
                 sent_at = _now_in_prague().isoformat(timespec="seconds")
                 for item in new_items:
                     identity = _item_identity(item)
-                    if identity:
+                    if identity and queued_by_url.get(item["url"], True):
                         seen_items[identity] = sent_at
                 cookies[SEEN_ITEMS_KEY] = _prune_seen_items(seen_items)
                 save_cookies(cookies, args.cookies_file)
@@ -1012,7 +1037,7 @@ def main(argv=None):
         sent_at = _now_in_prague().isoformat(timespec="seconds")
         for item in new_items:
             identity = _item_identity(item)
-            if identity:
+            if identity and queued_by_url.get(item["url"], True):
                 seen_items[identity] = sent_at
         cookies[SEEN_ITEMS_KEY] = _prune_seen_items(seen_items)
         save_cookies(cookies, args.cookies_file)

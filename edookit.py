@@ -10,6 +10,7 @@ import smtplib
 import subprocess
 import sys
 import time
+from copy import deepcopy
 from datetime import date
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -464,11 +465,13 @@ def keepalive(cookies, cookies_file, config=None):
 
 
 
-def parse_detail_page(html):
+def parse_detail_page(html, *, include_assignment_content=False):
     """Extract fields from any edookit detail page (assignment, message, evaluation, etc.).
 
     Returns a dict with 'name' (from detail-object-name), label/value pairs
     from the ft_row structure, and 'attachments' (list of {name, download_url}).
+    include_assignment_content adds paragraph boundaries and the isolated
+    subject link for publishing without class or recipient details.
     """
     soup = BeautifulSoup(html, "html.parser")
     check_auth(soup)
@@ -499,9 +502,17 @@ def parse_detail_page(html):
         if rich:
             paragraphs = rich.find_all("p")
             if paragraphs:
-                fields["description"] = "\n".join(p.get_text(strip=True) for p in paragraphs)
+                paragraph_text = [p.get_text(strip=True) for p in paragraphs]
+                fields["description"] = "\n".join(paragraph_text)
             else:
                 fields["description"] = rich.get_text(strip=True)
+            if include_assignment_content:
+                fields["paragraphs"] = []
+                for paragraph in paragraphs or [rich]:
+                    literal = deepcopy(paragraph)
+                    for br in literal.find_all("br"):
+                        br.replace_with("\n")
+                    fields["paragraphs"].append(literal.get_text().strip())
             continue
 
         value_el = row.find("span", class_="ft_c2") or row.find("div", class_="ft_c2")
@@ -515,6 +526,8 @@ def parse_detail_page(html):
             parts = []
             if link:
                 parts.append(link.get_text(strip=True))
+            if include_assignment_content:
+                fields["course_name"] = link.get_text(strip=True) if link else ""
             if info:
                 parts.append(re.sub(r"\s+", " ", info.get_text(strip=True)))
             fields[label] = " — ".join(parts) if parts else value_el.get_text(strip=True)

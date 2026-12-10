@@ -22,7 +22,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY edookit.py gather_updates.py ./
+COPY edookit.py gather_updates.py mqtt_homework.py ./
 
 # Config and state live on a bind-mounted volume
 VOLUME /data
