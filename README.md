@@ -107,24 +107,16 @@ If `EMAIL_TEST` is set, the run performs a second Azure-only translation pass af
 
 ### Optional homework webhook
 
-Set `HOMEWORK_WEBHOOK_URL` to deliver original Czech assignments to the
-dashboard. An absent, empty, or whitespace-only URL disables this lane without
-creating state or changing email delivery. Preview and prompt-only modes skip
-delivery too. The unguessable URL is the only application secret, carried over
-the tailnet without additional authentication headers.
+Set `HOMEWORK_WEBHOOK_URL` to deliver original Czech assignments to a webhook
+for use on a dashboard. An absent, empty, or whitespace-only URL disables this
+without creating state or changing email delivery. Preview and prompt-only modes
+skip delivery too. The unguessable URL is the only application secret.
 
 | Variable | Description |
 | -------- | ----------- |
-| `HOMEWORK_WEBHOOK_URL` | Full HTTP(S) URL with path `/school/<32–128 URL-safe random characters>`, without user information, query or fragment |
-| `HOMEWORK_TIMEOUT` | Total delivery budget per run in seconds, default `15`, range `1`–`120` |
+| `HOMEWORK_WEBHOOK_URL` | Full HTTP(S) URL with path `/school/<32–128 URL-safe random characters>` |
+| `HOMEWORK_TIMEOUT` | Timeout in seconds, default `15`, range `1`–`120` |
 | `HOMEWORK_OUTBOX_FILE` | Producer-only state file, default `homework-outbox.json` beside the cookies file |
-
-The existing inbox event flow is the only discovery source. There is no new
-assignment-list poll, historical backfill, or republishing of previously seen
-assignments. Each selected assignment is durably queued before its identity can
-enter the email seen ledger. The outbox uses atomic replacement, file and
-directory fsync, and a nonblocking exclusive lock. Keep it on a writable,
-persistent local filesystem, including its sibling `.lock` file.
 
 Packets contain numeric assignment IDs, original paragraph strings, and the
 subject link's course name without class or recipient details. They are
@@ -142,7 +134,7 @@ packet pending for an idempotent retry.
 
 Yearless deadlines resolve within the posting date's September–August school year.
 The source minute is preserved, and display expiry is immediately after that
-minute. Only a Friday `23:59` deadline extends to Monday `00:00`, in
+minute. However, a Friday `23:59` deadline extends to Monday `00:00`, in
 Europe/Prague including DST. Already-expired packets are discarded. Each
 delivery preserves its expiry, which the receiver enforces. Retries never extend it.
 
@@ -162,21 +154,6 @@ run exit nonzero after email has had its normal opportunity to run.
 `oldest_pending_at` is the oldest pending packet's immutable discovery timestamp,
 or null for an empty or unreadable queue. It exposes backlog age independently
 of the latest collection time and excludes acknowledged receipts.
-
-HTTP operations use the standard library in a subprocess so the shared timeout
-also bounds DNS, TCP, TLS and response waits. Status shares the same budget.
-An interrupted or uncertain acknowledgement may cause an idempotent retry
-with the same packet ID. A corrupt outbox, destination URL change,
-or lock contention fails closed rather than overwriting queued
-work. Do not share an outbox between collectors or change its destination
-without reviewing the pending state.
-If the outbox cannot be read or locked, status reports `outbox_pending: null`
-and `state: error` with a sanitized reason, rather than inventing a count.
-
-In the container, the default state file is `/data/homework-outbox.json`.
-`homework_delivery.py` adds no third-party dependency or broker credentials.
-Only a SHA-256 digest of the destination URL is persisted in the outbox.
-The URL is never included in command arguments or delivery error messages.
 
 ## Usage
 
