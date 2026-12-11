@@ -27,7 +27,7 @@ def now():
 
 
 def deadline_times(text, posted_at):
-    """Resolve a source minute in the posting date's August–July school year."""
+    """Resolve a source minute in the posting date's September–August school year."""
     match = re.fullmatch(
         r"\s*(?:to\s+)?(\d{1,2})\.\s*(\d{1,2})\."
         r"\s*(?:(\d{4})\s*)?,\s*(\d{1,2}):(\d{2})\s*",
@@ -38,8 +38,8 @@ def deadline_times(text, posted_at):
     day, month, year, hour, minute = match.groups()
     posted_at = posted_at.astimezone(PRAGUE)
     if year is None:
-        start_year = posted_at.year - (posted_at.month < 8)
-        year = start_year + (int(month) < 8)
+        start_year = posted_at.year - (posted_at.month < 9)
+        year = start_year + (int(month) < 9)
     due = datetime(int(year), int(month), int(day), int(hour), int(minute),
                    tzinfo=PRAGUE)
     # Reject nonexistent and ambiguous local minutes rather than inventing an offset.

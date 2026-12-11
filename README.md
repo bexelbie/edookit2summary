@@ -140,7 +140,7 @@ retry does not republish unchanged homework. Receipts are garbage-collected at
 expiry during the next run. Failed receipt persistence leaves the original
 packet pending for an idempotent retry.
 
-Yearless deadlines resolve within the posting date's August–July school year.
+Yearless deadlines resolve within the posting date's September–August school year.
 The source minute is preserved, and display expiry is immediately after that
 minute. Only a Friday `23:59` deadline extends to Monday `00:00`, in
 Europe/Prague including DST. Already-expired packets are discarded. Each
